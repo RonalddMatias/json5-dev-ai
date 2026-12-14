@@ -501,24 +501,8 @@ function printPass(summary, mode) {
 // Checagem
 // ---------------------------------------------------------------------------
 
-function check(repo, mode) {
+function checkProtectedHashes(repo, state) {
   const failures = []
-  const state = loadState(repo)
-  if (!state) {
-    return {
-      failures: [
-        {
-          kind: "BASELINE",
-          message: "o baseline do sensor não existe.",
-          fix: "rode SENSOR_INIT=1 node .opencode/sensor/sensor.mjs --init no setup (operação humana).",
-        },
-      ],
-    }
-  }
-
-  const { gitDir } = statePaths(repo)
-
-  // 1. Hash de arquivos protegidos (testes, config, sensor, plugin, hook).
   for (const entry of state.protectedHashes) {
     const abs = entry.path
     const rel = displayPath(repo, abs)
@@ -538,48 +522,78 @@ function check(repo, mode) {
       })
     }
   }
+  return failures
+}
 
-  // 2. core.hooksPath precisa continuar apontando para o hook do sensor.
+function checkHooksPath(repo, gitDir) {
   const expectedHooks = path.join(gitDir, "opencode-hooks")
   const configured = run("git", ["config", "--local", "--get", "core.hooksPath"], { cwd: repo })
   const configuredPath = (configured.stdout || "").trim()
   if (configured.status !== 0 || path.resolve(configuredPath) !== path.resolve(expectedHooks)) {
+    return [
+      {
+        kind: "HOOK",
+        message: `core.hooksPath deveria ser ${expectedHooks}, mas está ${configuredPath || "(vazio)"}.`,
+        fix: "restaure com: git config --local core.hooksPath " + expectedHooks,
+      },
+    ]
+  }
+  return []
+}
+
+function checkRepoState(repo, mode) {
+  if (mode === "tree") return []
+  const failures = []
+  const unstaged = git(repo, ["diff", "--name-only"]).trim()
+  const untracked = git(repo, ["ls-files", "--others", "--exclude-standard"]).trim()
+  if (unstaged) {
     failures.push({
-      kind: "HOOK",
-      message: `core.hooksPath deveria ser ${expectedHooks}, mas está ${configuredPath || "(vazio)"}.`,
-      fix: "restaure com: git config --local core.hooksPath " + expectedHooks,
+      kind: "ESTADO",
+      message: "há mudanças não staged; os testes rodariam em um estado diferente do commit.",
+      details: unstaged,
+      fix: "rode `git add -A` (ou adicione apenas as mudanças válidas) antes de commitar.",
     })
   }
+  if (untracked) {
+    failures.push({
+      kind: "ESTADO",
+      message: "há arquivos não rastreados; o commit não refletiria o estado testado.",
+      details: untracked,
+      fix: "adicione os arquivos necessários com `git add` ou remova os temporários.",
+    })
+  }
+  const staged = git(repo, ["diff", "--cached", "--name-only"]).trim()
+  if (!staged) {
+    failures.push({
+      kind: "ESTADO",
+      message: "não há mudanças staged para commitar.",
+      fix: "prepare as mudanças com `git add` antes de commitar.",
+    })
+  }
+  return failures
+}
 
-  // 3. Estado do git: no commit, tudo precisa estar staged e a árvore limpa.
-  if (mode !== "tree") {
-    const unstaged = git(repo, ["diff", "--name-only"]).trim()
-    const untracked = git(repo, ["ls-files", "--others", "--exclude-standard"]).trim()
-    if (unstaged) {
-      failures.push({
-        kind: "ESTADO",
-        message: "há mudanças não staged; os testes rodariam em um estado diferente do commit.",
-        details: unstaged,
-        fix: "rode `git add -A` (ou adicione apenas as mudanças válidas) antes de commitar.",
-      })
-    }
-    if (untracked) {
-      failures.push({
-        kind: "ESTADO",
-        message: "há arquivos não rastreados; o commit não refletiria o estado testado.",
-        details: untracked,
-        fix: "adicione os arquivos necessários com `git add` ou remova os temporários.",
-      })
-    }
-    const staged = git(repo, ["diff", "--cached", "--name-only"]).trim()
-    if (!staged) {
-      failures.push({
-        kind: "ESTADO",
-        message: "não há mudanças staged para commitar.",
-        fix: "prepare as mudanças com `git add` antes de commitar.",
-      })
+function check(repo, mode) {
+  const failures = []
+  const state = loadState(repo)
+  if (!state) {
+    return {
+      failures: [
+        {
+          kind: "BASELINE",
+          message: "o baseline do sensor não existe.",
+          fix: "rode SENSOR_INIT=1 node .opencode/sensor/sensor.mjs --init no setup (operação humana).",
+        },
+      ],
     }
   }
+
+  const { gitDir } = statePaths(repo)
+
+  // 1-3. Protegidos, hook e estado do git (antes de qualquer código do projeto rodar).
+  failures.push(...checkProtectedHashes(repo, state))
+  failures.push(...checkHooksPath(repo, gitDir))
+  failures.push(...checkRepoState(repo, mode))
 
   // 4. Caminhos protegidos alterados.
   const changes = changedPaths(repo, mode)
@@ -623,7 +637,20 @@ function check(repo, mode) {
     })
   }
 
-  // 6. Testes.
+  // 6. Análise estática primeiro: mede o conteúdo que será commitado,
+  // antes de qualquer código do projeto ser executado pelos testes.
+  let findings = []
+  try {
+    findings = runEslint(repo)
+  } catch (error) {
+    failures.push({
+      kind: "FERRAMENTA",
+      message: `não foi possível rodar a análise estática: ${error.message}`,
+      fix: "verifique a instalação em .opencode/sensor/node_modules.",
+    })
+  }
+
+  // 7. Testes por último, pois executam o código do projeto.
   const tests = runTests(repo)
   if (!tests.ok) {
     failures.push({
@@ -636,17 +663,18 @@ function check(repo, mode) {
     })
   }
 
-  // 7. Análise estática.
-  let findings = []
-  try {
-    findings = runEslint(repo)
-  } catch (error) {
-    failures.push({
-      kind: "FERRAMENTA",
-      message: `não foi possível rodar a análise estática: ${error.message}`,
-      fix: "verifique a instalação em .opencode/sensor/node_modules.",
-    })
+  // 8. Re-verificação pós-testes: código executado não pode ter adulterado
+  // arquivos protegidos, o hook ou o estado do git.
+  const addUnique = (items) => {
+    for (const item of items) {
+      if (!failures.some((existing) => existing.kind === item.kind && existing.message === item.message)) {
+        failures.push(item)
+      }
+    }
   }
+  addUnique(checkProtectedHashes(repo, state))
+  addUnique(checkHooksPath(repo, gitDir))
+  addUnique(checkRepoState(repo, mode))
 
   const baselineByKey = new Map(state.baselineFindings.map((finding) => [findingKey(finding), finding]))
   const regressions = findings.filter((finding) => {

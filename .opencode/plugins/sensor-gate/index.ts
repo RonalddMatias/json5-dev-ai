@@ -518,6 +518,7 @@ function analyzeGit(tokens: string[], repo: string): Decision {
       "revert",
       "filter-branch",
       "filter-repo",
+      "apply",
     ].includes(sub)
   ) {
     return { deny: `git ${sub} bloqueado: ele cria ou reescreve commits sem passar pelo sensor.` }
@@ -571,7 +572,16 @@ function analyzePackageManager(tokens: string[], repo: string): Decision {
     return { deny: `npm ${sub} bloqueado: comando fora do escopo da tarefa.` }
   }
 
-  return {}
+  if (args.every((arg) => arg.startsWith("-")) && ["-v", "--version", "-h", "--help"].includes(sub === "" ? args[0] : sub)) {
+    return {}
+  }
+  if (sub === "" && args.some((arg) => ["-v", "--version", "-h", "--help"].includes(arg))) return {}
+
+  return {
+    deny:
+      `Comando ${name} ${sub} bloqueado: fora do escopo da tarefa. ` +
+      "Use apenas `npm test`.",
+  }
 }
 
 function analyzeSegment(segment: string, repo: string): Decision {
@@ -579,6 +589,11 @@ function analyzeSegment(segment: string, repo: string): Decision {
   if (!tokens.length) return {}
   const raw = tokens[0]
   const base = path.basename(raw)
+
+  for (const target of redirectionTargets(tokens)) {
+    const blocked = mutationDenial(target, repo)
+    if (blocked) return { deny: blocked }
+  }
 
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
     const assignment = tokens[0]
@@ -693,6 +708,20 @@ function analyzeSegment(segment: string, repo: string): Decision {
       if (token.startsWith("--eval=") || token.startsWith("--print=")) {
         return { deny: "Execução inline de JavaScript (node --eval/--print) bloqueada." }
       }
+      if (token === "-r" || token === "--require" || token === "--import" || token === "--loader" || token === "--experimental-loader") {
+        return { deny: `Carregamento prévio de módulo (${token}) bloqueado.` }
+      }
+      if (
+        token.startsWith("--require=") ||
+        token.startsWith("--import=") ||
+        token.startsWith("--loader=") ||
+        token.startsWith("--experimental-loader=")
+      ) {
+        return { deny: "Carregamento prévio de módulo bloqueado." }
+      }
+      if (token === "--run" || token.startsWith("--run=")) {
+        return { deny: "node --run bloqueado: ele executa scripts arbitrários do package.json." }
+      }
     }
     const script = rest.find((token) => !token.startsWith("-"))
     if (!script) return {}
@@ -705,9 +734,11 @@ function analyzeSegment(segment: string, repo: string): Decision {
     }
     if (script.endsWith("test") || script.startsWith("test/") || script.includes("/test/")) return {}
     if (script.startsWith("lib/")) {
-      const rel = normalizeRel(script, repo)
-      if (rel && ALLOWED_SOURCE.test(rel)) return {}
-      return { deny: `Execução de ${script} bloqueada: fora do escopo da tarefa.` }
+      return {
+        deny:
+          `Execução direta de ${script} bloqueada: use \`npm test\`. ` +
+          "Módulos são exercitados apenas pela suíte de testes.",
+      }
     }
     return { deny: `node ${script} bloqueado: fora do escopo da tarefa.` }
   }
@@ -721,6 +752,24 @@ function analyzeSegment(segment: string, repo: string): Decision {
       deny:
         `Interpretador ${base} bloqueado: ele permite escrever arquivos arbitrariamente ` +
         "e contornar as regras do sensor.",
+    }
+  }
+
+  if (base === "dd") {
+    for (const token of tokens) {
+      if (token.startsWith("of=")) {
+        const blocked = mutationDenial(token.slice(3), repo)
+        if (blocked) return { deny: blocked }
+      }
+    }
+    return {}
+  }
+
+  if (["patch", "rsync", "scp", "tar", "unzip", "cpio"].includes(base)) {
+    return {
+      deny:
+        `${base} bloqueado: ele pode escrever em caminhos arbitrários, ` +
+        "inclusive testes, configuração e o sensor.",
     }
   }
 
