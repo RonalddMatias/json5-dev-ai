@@ -263,3 +263,6 @@ vite.config.ts.timestamp-*
 # Files created by tests
 test/output.json
 test/test.json
+
+# Sensor local (dependências instaladas fora do package.json do projeto)
+.opencode/sensor/node_modules/
