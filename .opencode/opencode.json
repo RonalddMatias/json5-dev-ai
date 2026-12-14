@@ -1,0 +1,8 @@
+{
+  "plugins": [
+    {
+      "package": "./plugins/sensor-gate",
+      "options": {}
+    }
+  ]
+}
